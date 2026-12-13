@@ -572,10 +572,10 @@ impl PlayerScreen {
                 self.hud.extend(now, LIVE_BANNER_MS);
                 plx_machine::idle::invalidate();
             }
-            // A virtual channel plays a library item the app holds itself, so it pauses: it falls
-            // behind live, and OK (below) jumps back.
+            // A virtual channel (or a Tunarr channel played directly) plays a library item the app
+            // holds itself, so it pauses: it falls behind live, and OK (below) jumps back.
             consts::Key::Play | consts::Key::Pause | consts::Key::PlayPause
-                if edge == Edge::Down && live.is_some_and(|l| l.is_virtual()) =>
+                if edge == Edge::Down && live.is_some_and(|l| l.plays_item()) =>
             {
                 let play = match key {
                     consts::Key::Play => Some(true),
@@ -591,7 +591,7 @@ impl PlayerScreen {
                 if !self.live_typed.is_empty() {
                     ask(fx, LiveTvReq::Typed(std::mem::take(&mut self.live_typed)));
                 } else if failed || behind {
-                    // A failed tune retries; a virtual channel fallen behind is tuned again, which
+                    // A failed tune retries; a channel's item fallen behind is tuned again, which
                     // is Jump to live.
                     ask(fx, LiveTvReq::Retry);
                 }

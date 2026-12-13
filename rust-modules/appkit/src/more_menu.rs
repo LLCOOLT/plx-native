@@ -801,16 +801,16 @@ where
 /// `player::failure_actions`). Pure over the flag so both shapes are testable without a session.
 /// **No rung can change what plays**: Force Direct Play, or a Tunarr channel — a stream Tunarr
 /// encodes to its own settings, with no Plex item behind it for a rung to re-decide. (A virtual
-/// channel's programme IS a Plex item, and keeps the ladder.)
+/// channel's programme, or a Tunarr channel's played directly, IS a Plex item, and keeps the ladder.)
 fn no_ladder(ps: &plx_media::route::PlaybackSession) -> bool {
     plx_media::route::forced_direct_play(ps) || plx_media::route::live_stream(ps)
 }
 
 /// Is the Audio & Subtitles row offered? Only on a channel (elsewhere the control row's discs open
 /// the panel), and only on one whose programme is a Plex item with tracks to list — a virtual
-/// channel; a Tunarr stream has none the server describes.
+/// channel, or a Tunarr channel played directly; a Tunarr stream has none the server describes.
 fn tracks_offered(ps: &plx_media::route::PlaybackSession) -> bool {
-    plx_media::route::live(ps).is_some_and(|l| l.is_virtual())
+    plx_media::route::live(ps).is_some_and(|l| l.plays_item())
 }
 
 fn rows_for(forced: bool) -> Vec<Action> {

@@ -14,6 +14,10 @@ print in the C library's zone; when the library says UTC, in the set's own zone 
 clock service, else in the zone Tunarr writes XMLTV in (`plx_base::wallclock`). The guide opens on
 the channel last tuned (`Session::livetv_channel`).
 
+A Tunarr that names the Plex item each channel airs (the `source` field of its
+`/api/channels/:id/native-playback` route) has its programmes **direct played** from Plex instead of
+its transcoded stream — see [Direct play from Plex](#direct-play-from-plex).
+
 Since 0.12.0 Live TV also airs **virtual channels** the app makes from the viewer's own library,
 with or without Tunarr — see [Virtual channels](#virtual-channels) at the end.
 
@@ -22,7 +26,8 @@ with or without Tunarr — see [Virtual channels](#virtual-channels) at the end.
 PlxNative gets Live TV by being a client of **[Tunarr](https://github.com/chrisbenincasa/tunarr)**,
 exactly as Plex, Jellyfin and IPTV players are: Tunarr presents itself as an HDHomeRun tuner and
 publishes an XMLTV guide, and we consume those two surfaces directly. Plex Media Server is not in
-the path — no `/livetv/*`, no Plex DVR, no Plex Pass. Tunarr builds its channels from the same
+the path of Tunarr's stream — no `/livetv/*`, no Plex DVR, no Plex Pass — though a programme Tunarr
+names a Plex item for is played from Plex directly ([Direct play from Plex](#direct-play-from-plex)). Tunarr builds its channels from the same
 libraries this app already browses, so nothing Plex offers here is lost that this path needed.
 
 Not in scope: Plex's free FAST channels, Plex DVR, recording, and a real (broadcast) HDHomeRun.
@@ -151,7 +156,9 @@ Check `docs/module-layers.md` before cutting the modules; the table is the inten
 
 ### Playback
 
-A **live route** beside the Plex route, not a branch inside it:
+A **live route** beside the Plex route, not a branch inside it (for Tunarr's stream; a programme
+Tunarr names a Plex item for plays through the Plex route instead, see
+[Direct play from Plex](#direct-play-from-plex)):
 
 - Source: the lineup entry's `URL`. No MDE, no `/decision`, no transcode request (Tunarr already
   transcoded), no `/:/timeline` reports, no scrobble, no watch-state writes of any kind.
@@ -278,3 +285,42 @@ module doc indexes the parts), the lineup merge in `plx_data::livetv` (`virtual_
   quietly (`route::request_play_channel`: no PlayQueue, timeline or scrobble — a channel never
   touches the profile's history), under the Live TV session, so the banner and the channel keys
   work. The next programme follows when one ends; a pause falls behind live and OK jumps back.
+
+## Direct play from Plex
+
+**Status: implemented; host-tested against fixture responses, not yet verified on the television
+or against a live Tunarr.** Tunarr's HDHR stream re-encodes every programme to the channel's
+transcode settings, so a Tunarr channel never direct plays. Tunarr also has a per-channel JSON
+route for native clients, `GET /api/channels/{uuid}/native-playback`: what airs now (`current`) and
+next, with `seekOffsetMs` (how far into the programme the channel is) and `remainingMs` (how long
+the schedule still airs it). The `plxnative/native-direct-play` branch of the
+[LLCOOLT/tunarr](https://github.com/LLCOOLT/tunarr) fork adds `source` to a content item — the
+media server's type, its stored client identifier (Plex `machineIdentifier`) and the item's
+ratingKey — and `durationMs`. Upstream Tunarr has the route but not `source`.
+
+Code: `plx_data::livetv::native` (the route, parsed, and the resolve), `app::livetv` (`tune`,
+`land_native`, `play_item`), `LiveSession::direct` / `LiveSession::plays_item`.
+
+- **On every tune of a Tunarr channel**, the channel's UUID comes out of its lineup URL
+  (`/stream/channels/{uuid}.ts`) and a worker asks the route. A Plex `source` whose server this
+  profile reaches (`plex::id_of_machine`) and whose item it can read (`Client::metadata`) plays
+  that item from `seekOffsetMs` plus the time the question took, quietly
+  (`route::request_play_channel`: no PlayQueue, timeline or scrobble), exactly as a virtual
+  channel's programme plays. It is an ordinary Plex resolve: Playback > Direct Play and the quality
+  ladder apply, the file's own audio and subtitle tracks are offered, and it pauses (falling behind
+  live; OK jumps back).
+- **The channel moves on** when the item ends, or when playback reaches `seekOffsetMs +
+  remainingMs` (the schedule cuts the programme), whichever is first: the channel is tuned again,
+  which asks the route again.
+- **Tunarr's stream plays instead** for upstream Tunarr, filler, a local file, a Jellyfin/Emby
+  item, a server this profile does not reach, a programme within 15 s of its end, an unreachable or
+  older route — and for the rest of the run on a channel whose direct playback failed to request or
+  to play. When what airs on the stream is followed by a Plex item the route names (`next`), the
+  channel is re-tuned when it ends so that programme plays directly; a Tunarr that names no
+  sources is never re-tuned this way.
+- The route is a read; it records the current item in Tunarr's play history, as a stream tune
+  does. Nothing is written to Plex.
+- Risks: a resolve plus a Plex start is slower than reattaching to a warm Tunarr session, so
+  zapping is slower on a direct channel; and the re-tune at a programme boundary is a visible cut
+  where the stream would have been continuous.
+

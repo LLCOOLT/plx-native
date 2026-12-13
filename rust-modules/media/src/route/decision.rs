@@ -403,15 +403,18 @@ pub struct PlaybackSession {
     /// machine still owns the engine, this says what the session may write. See
     /// [`preview_request`].
     resolved_as_preview: bool,
-    /// This session was RESOLVED for a virtual channel's programme ([`request_play_channel`]):
+    /// This session was RESOLVED for a channel's programme — a virtual channel's, or a Tunarr
+    /// channel's played directly ([`request_play_channel`]):
     /// like a preview it writes nothing to the account ([`quiet_request`]), unlike one it is an
     /// ordinary playback on the player route.
     resolved_as_channel: bool,
-    /// **The Live TV channel this playback is**, when it is one (`crate::live`). A Tunarr channel
+    /// **The Live TV channel this playback is**, when it is one (`crate::live`). Tunarr's STREAM
     /// has no Plex item behind it — no `cur_rk`, no transcode session, no timeline reporter — so
     /// this is the one field that says what is on screen; [`install_live_stream`] sets it. A
-    /// virtual channel's programme is a Plex item played quietly ([`request_play_channel`]), and
-    /// its plan keeps the session the tune set ([`set_live_tuning`]); every other Plex plan
+    /// programme a channel plays as an item (a virtual channel's, or a Tunarr channel's played
+    /// directly — `LiveSession::plays_item`) is a Plex item played quietly
+    /// ([`request_play_channel`]), and its plan keeps the session the tune set
+    /// ([`set_live_tuning`]); every other Plex plan
     /// ([`apply_plan`]) and [`end_live`] clear it.
     live: Option<crate::live::LiveSession>,
 }
@@ -5348,12 +5351,13 @@ pub fn live(ps: &PlaybackSession) -> Option<&crate::live::LiveSession> {
     ps.live.as_ref()
 }
 
-/// Is this playback a real-time Live TV STREAM (a Tunarr channel), as against a virtual
-/// channel's programme — a library file that arrives faster than it plays, which keeps the Live
-/// TV session for the banner and the channel keys but needs none of a stream's handling (the
-/// engine's two-lane prime, `engine::prime_depth`).
+/// Is this playback a real-time Live TV STREAM (a Tunarr channel's transcode), as against a
+/// library item a channel plays — a virtual channel's programme, or a Tunarr channel's played
+/// directly — a file that arrives faster than it plays, which keeps the Live TV session for the
+/// banner and the channel keys but needs none of a stream's handling (the engine's two-lane
+/// prime, `engine::prime_depth`).
 pub fn live_stream(ps: &PlaybackSession) -> bool {
-    ps.live.as_ref().is_some_and(|l| !l.is_virtual())
+    ps.live.as_ref().is_some_and(|l| !l.plays_item())
 }
 
 /// **Install a Live TV channel as the playback** — the channel's URL, the declaration its probe
@@ -8282,7 +8286,8 @@ pub fn request_play_movie(ps: &mut PlaybackSession, meta: &mut plx_data::stores:
     )
 }
 
-/// **Play a programme on a virtual channel** (`plx_data::vchannel`): the item as [`request_play`]
+/// **Play a channel's programme** — a virtual channel's (`plx_data::vchannel`), or a Tunarr
+/// channel's played directly (`plx_data::livetv::native`): the item as [`request_play`]
 /// plays it, but resolved QUIET — no PlayQueue, no timeline, no stop scrobble
 /// ([`quiet_request`]) — and keeping the Live TV session the tune installed
 /// ([`set_live_tuning`]), which the landing would otherwise clear. The caller arms the offset into

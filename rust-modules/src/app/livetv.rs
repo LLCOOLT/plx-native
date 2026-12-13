@@ -14,6 +14,16 @@
 //!    channel as the playback (`route::install_live_stream`) and start the engine. A failed probe
 //!    leaves the banner saying the channel is unavailable, and OK retries.
 //!
+//! **Direct play.** Before step 2, a Tunarr channel is asked what it airs now
+//! (`plx_data::livetv::native`, on a worker). When Tunarr names the Plex item and this profile
+//! reaches its server, the programme's own file plays from where the channel is in it, quietly and
+//! under the Live TV session, exactly as a virtual channel's programme plays (below) — no
+//! transcode, the file's own tracks, and Playback > Direct Play applies to it. The channel moves on
+//! when the item ends, or when the playback reaches the point the schedule cuts it. Anything else —
+//! upstream Tunarr, filler, a local file, a server out of reach, or a direct playback that failed —
+//! plays Tunarr's stream through steps 2 and 3. Filler or a local file followed by a Plex item is
+//! re-tuned when it ends, so the next programme plays directly.
+//!
 //! A live stream that ENDS (Tunarr restarted, the network dropped) is re-tuned rather than left,
 //! a bounded number of times; an engine failure is retried the same way before the failure
 //! read-out is allowed to stand.
@@ -28,6 +38,7 @@
 use super::bridge::{self, AppHost};
 use super::App;
 use plx_machine::machine::{InputOwner, MachineId};
+use plx_data::livetv::native;
 use plx_media::live::{LiveSession, ProbeError, StreamFacts};
 use plx_screens::registry::{AppArg, HomeTab, LiveTvReq};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -45,6 +56,13 @@ struct Pending {
     rx: Receiver<Result<StreamFacts, ProbeError>>,
 }
 
+/// Tunarr asked what a channel airs, so its programme can play directly.
+struct Asking {
+    epoch: u64,
+    url: String,
+    rx: Receiver<native::Outcome>,
+}
+
 /// The tuner: the probe in flight, and the automatic re-tune schedule.
 #[derive(Default)]
 pub(crate) struct LiveTuner {
@@ -58,6 +76,15 @@ pub(crate) struct LiveTuner {
     /// instead of reading seconds of its stream first. Tunarr encodes every channel to its one
     /// transcode configuration, so the answer holds; a re-tune after a failure probes afresh.
     known: std::collections::HashMap<String, StreamFacts>,
+    asking: Option<Asking>,
+    /// While a programme plays directly: the item position (ns) at which the channel's schedule
+    /// cuts it, after which the channel has moved on and is tuned again.
+    item_end_ns: Option<i64>,
+    /// While Tunarr's stream plays something that cannot be played directly (filler, a local file)
+    /// and a Plex item follows: when to tune again (wall ms), to play that one directly.
+    direct_at_ms: Option<i64>,
+    /// Channels (by stream URL) whose direct playback failed this run: they play Tunarr's stream.
+    direct_failed: std::collections::HashSet<String>,
 }
 
 /// The declaration a tune of `url` may start with, skipping the probe: one already measured,
@@ -173,16 +200,36 @@ fn tune(app: &mut App, lineup: Arc<plx_data::livetv::guide::Lineup>, index: usiz
         app.bridge.seed_player_hud(plx_screens::player::LIVE_BANNER_MS);
     }
     plx_media::player::lifecycle::set_paused(false);
+    app.livetv.epoch += 1;
+    app.livetv.retry_at = None;
+    app.livetv.pending = None;
+    app.livetv.asking = None;
+    app.livetv.item_end_ns = None;
+    app.livetv.direct_at_ms = None;
     if let Some(playlist) = virtual_playlist {
-        app.livetv.epoch += 1;
-        app.livetv.retry_at = None;
-        app.livetv.pending = None;
         tune_virtual(app, &playlist, now);
         plx_machine::idle::invalidate();
         return;
     }
-    app.livetv.epoch += 1;
-    app.livetv.retry_at = None;
+    // Ask Tunarr what airs, to play it directly when it can be.
+    if native::channel_id_of(&url).is_some() && !app.livetv.direct_failed.contains(&url) {
+        let (tx, rx) = mpsc::channel();
+        let ask_url = url.clone();
+        let spawned = plx_base::task::spawn_small("livetv-native", move || {
+            let _ = tx.send(native::resolve(&ask_url));
+            plx_machine::idle::wake();
+        });
+        if spawned {
+            app.livetv.asking = Some(Asking { epoch: app.livetv.epoch, url, rx });
+            plx_machine::idle::invalidate();
+            return;
+        }
+    }
+    tune_stream(app, url);
+}
+
+/// Steps 2 and 3 for Tunarr's stream.
+fn tune_stream(app: &mut App, url: String) {
     // A channel measured before starts at once.
     if let Some(facts) = known_facts(&app.livetv.known, &url, app.livetv.retries) {
         app.livetv.pending = None;
@@ -224,15 +271,28 @@ fn tune_virtual(app: &mut App, playlist: &str, now: u32) {
         schedule_retry(app, now);
         return;
     };
-    let Some(mut session) = plx_media::route::live(&app.player.session).cloned() else { return };
+    let offset_ms = (wall - slot.start_ms).max(0);
+    if !play_item(app, &programme, offset_ms, false) {
+        fail(app);
+        schedule_retry(app, now);
+    }
+}
+
+/// Play a library item as the channel's programme, from `offset_ms` into it: a virtual channel's,
+/// or (`direct`) a Tunarr channel's played from its Plex server. Quiet
+/// (`route::request_play_channel`), under the Live TV session the tune installed. `false` when the
+/// playback could not even be requested.
+fn play_item(app: &mut App, programme: &plx_data::vchannel::schedule::Program, offset_ms: i64, direct: bool) -> bool {
+    let Some(mut session) = plx_media::route::live(&app.player.session).cloned() else { return false };
     session.facts = Some(StreamFacts::TUNARR_DEFAULT);
     session.failed = false;
-    session.airing_start_ms = Some(slot.start_ms);
+    session.direct = direct;
+    session.airing_start_ms = Some(plx_base::wallclock::now_ms() - offset_ms);
     plx_media::route::set_live_tuning(&mut app.player.session, session);
-    let offset_ns = (wall - slot.start_ms).max(0) * 1_000_000;
-    let (title, ctx) = virtual_titles(&programme);
+    let offset_ns = offset_ms.max(0) * 1_000_000;
+    let (title, ctx) = virtual_titles(programme);
     plx_base::eventlog::log(&format!(
-        "livetv: virtual tune rk={} offset={}s", programme.rk, offset_ns / 1_000_000_000
+        "livetv: {} tune rk={} offset={}s", if direct { "direct" } else { "virtual" }, programme.rk, offset_ns / 1_000_000_000
     ));
     let requested = plx_media::route::request_play_channel(
         &mut app.player.session,
@@ -246,9 +306,7 @@ fn tune_virtual(app: &mut App, playlist: &str, now: u32) {
         &ctx,
     );
     if !requested {
-        fail(app);
-        schedule_retry(app, now);
-        return;
+        return false;
     }
     super::playback::start_playback(
         &mut app.player.session,
@@ -263,9 +321,41 @@ fn tune_virtual(app: &mut App, playlist: &str, now: u32) {
     if let Some(channel) = plx_media::route::live(&app.player.session).and_then(|l| l.channel()) {
         plx_data::livetv::remember_channel(&channel.number);
     }
+    true
 }
 
-/// The HUD's title and context line for a virtual channel's programme: the show and the episode
+/// Tunarr answered what a channel airs (`native::resolve`): play the programme directly, or the
+/// stream, arming the timer that moves the channel on.
+fn land_native(app: &mut App, url: String, outcome: native::Outcome) {
+    match outcome {
+        native::Outcome::Direct { program, offset_ms, end_ms } => {
+            if play_item(app, &program, offset_ms, true) {
+                app.livetv.item_end_ns = Some(end_ms * 1_000_000);
+                plx_machine::idle::invalidate();
+                return;
+            }
+            plx_base::eventlog::log("livetv: the direct playback could not be requested; playing Tunarr's stream");
+            app.livetv.direct_failed.insert(url.clone());
+            unmark_direct(app);
+        }
+        native::Outcome::Stream { until_ms } => {
+            app.livetv.direct_at_ms = until_ms.map(|ms| plx_base::wallclock::now_ms() + ms);
+        }
+    }
+    tune_stream(app, url);
+}
+
+/// The session back to Tunarr's stream: not direct, no item position.
+fn unmark_direct(app: &mut App) {
+    if let Some(mut session) = plx_media::route::live(&app.player.session).cloned() {
+        session.direct = false;
+        session.airing_start_ms = None;
+        session.facts = None;
+        plx_media::route::set_live_tuning(&mut app.player.session, session);
+    }
+}
+
+/// The HUD's title and context line for a programme a channel plays as an item: the show and the episode
 /// ("S2 · E5 · Title"), or the film and its year.
 fn virtual_titles(p: &plx_data::vchannel::schedule::Program) -> (String, String) {
     if p.episode && !p.show_title.is_empty() {
@@ -310,8 +400,26 @@ fn fail(app: &mut App) {
     plx_machine::idle::invalidate();
 }
 
-/// Once a frame: land the probe, and run the automatic re-tune schedule.
+/// Once a frame: land Tunarr's answer and the probe, move a directly played channel on, and run the
+/// automatic re-tune schedule.
 pub(crate) fn pump(app: &mut App, now: u32) {
+    if let Some(asking) = app.livetv.asking.as_ref() {
+        match asking.rx.try_recv() {
+            Ok(outcome) => {
+                let Asking { epoch, url, .. } = app.livetv.asking.take().expect("checked above");
+                if epoch == app.livetv.epoch && plx_media::route::live(&app.player.session).is_some() {
+                    land_native(app, url, outcome);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                let Asking { epoch, url, .. } = app.livetv.asking.take().expect("checked above");
+                if epoch == app.livetv.epoch && plx_media::route::live(&app.player.session).is_some() {
+                    tune_stream(app, url);
+                }
+            }
+        }
+    }
     if let Some(pending) = app.livetv.pending.as_ref() {
         match pending.rx.try_recv() {
             Ok(result) => {
@@ -352,12 +460,38 @@ pub(crate) fn pump(app: &mut App, now: u32) {
     if live.facts.is_some() && plx_media::player::seen_frame() {
         app.livetv.retries = 0;
     }
-    // An engine that failed on a live channel is re-tuned before the read-out is left standing.
+    // An engine that failed on a live channel is re-tuned before the read-out is left standing. A
+    // programme that failed to play directly is re-tuned onto Tunarr's stream instead, at once.
     if app.livetv.retry_at.is_none()
         && live.facts.is_some()
         && plx_appkit::player_hud::transport_hidden(&app.player.session)
     {
-        schedule_retry(app, now);
+        if live.direct {
+            if let Some(ch) = live.channel() {
+                plx_base::eventlog::log("livetv: the direct playback failed; playing Tunarr's stream");
+                app.livetv.direct_failed.insert(ch.url.clone());
+            }
+            app.livetv.retry_at = Some(now);
+        } else {
+            schedule_retry(app, now);
+        }
+    }
+    // A programme played directly has reached the point the schedule cuts it, or filler on the
+    // stream has ended before a programme that plays directly: the channel moves on, so tune it.
+    let moved_on = !live.failed && channel_moved_on(
+        live.direct,
+        app.livetv.item_end_ns,
+        app.livetv.direct_at_ms,
+        plx_media::player::seen_frame(),
+        plx_media::player::playpos_ns(),
+        plx_base::wallclock::now_ms(),
+    );
+    if moved_on && app.livetv.retry_at.is_none() && app.route() == AppArg::Player {
+        plx_base::eventlog::log("livetv: the channel moved on; tuning its next programme");
+        plx_media::player::stop_bufferfeed(&mut app.player.session, &mut app.adapters.player);
+        app.livetv.retries = 0;
+        tune(app, live.lineup, live.index, live.previous, now);
+        return;
     }
     if app.livetv.retry_at.is_some_and(|at| now.wrapping_sub(at) < u32::MAX / 2) {
         app.livetv.retry_at = None;
@@ -365,6 +499,18 @@ pub(crate) fn pump(app: &mut App, now: u32) {
             plx_base::eventlog::log(&format!("livetv: automatic re-tune {}/{}", app.livetv.retries, AUTO_RETRIES));
             tune(app, live.lineup, live.index, live.previous, now);
         }
+    }
+}
+
+/// Has the channel moved on from what plays? A programme played `direct`ly has when its item
+/// reaches `item_end_ns` — once it shows a picture, for until then the position is the seek's, not
+/// playback's. Tunarr's stream has when the wall clock reaches `direct_at_ms`, the end of filler
+/// before a programme that plays directly.
+fn channel_moved_on(direct: bool, item_end_ns: Option<i64>, direct_at_ms: Option<i64>, seen_frame: bool, playpos_ns: i64, wall_ms: i64) -> bool {
+    match (direct, item_end_ns, direct_at_ms) {
+        (true, Some(end), _) => seen_frame && playpos_ns >= end,
+        (false, _, Some(at)) => wall_ms >= at,
+        _ => false,
     }
 }
 
@@ -378,8 +524,9 @@ fn schedule_retry(app: &mut App, now: u32) {
 /// The live stream drained to its end: a channel does not end, so this is a dropped connection.
 /// Re-tune it (bounded); when the budget is spent, leave the banner saying it is unavailable.
 pub(crate) fn stream_ended(app: &mut App, now: u32) {
-    // A virtual channel's programme ended: the channel moves on to the next one, at once.
-    if let Some(live) = plx_media::route::live(&app.player.session).cloned().filter(|l| l.is_virtual()) {
+    // A programme the channel played as an item (a virtual channel's, or a Tunarr channel's played
+    // directly) ended: the channel moves on to the next one, at once.
+    if let Some(live) = plx_media::route::live(&app.player.session).cloned().filter(|l| l.plays_item()) {
         plx_base::eventlog::log("livetv: the programme ended; the virtual channel moves on");
         plx_media::player::stop_bufferfeed(&mut app.player.session, &mut app.adapters.player);
         app.livetv.retries = 0;
@@ -450,3 +597,30 @@ mod known_facts_tests {
         assert_eq!(known_facts(&known, "http://192.0.2.20:8000/stream/channels/2.ts", 0), None);
     }
 }
+
+#[cfg(test)]
+mod moved_on_tests {
+    use super::channel_moved_on;
+
+    const MIN: i64 = 60_000_000_000;
+
+    /// A programme played directly moves on where the schedule cuts it, by the item's position, so
+    /// a pause (behind live) still sees the whole of what the channel aired.
+    #[test]
+    fn a_direct_programme_moves_on_at_its_scheduled_end() {
+        assert!(!channel_moved_on(true, Some(30 * MIN), None, true, 29 * MIN, i64::MAX));
+        assert!(channel_moved_on(true, Some(30 * MIN), None, true, 30 * MIN, 0));
+        assert!(!channel_moved_on(true, Some(30 * MIN), None, false, 30 * MIN, 0), "a seek in flight is not the end");
+        assert!(!channel_moved_on(true, None, Some(0), true, 30 * MIN, 0), "a direct programme ignores the stream's timer");
+    }
+
+    /// Tunarr's stream is tuned again when the filler before a direct programme ends — and never
+    /// when nothing direct follows.
+    #[test]
+    fn the_stream_moves_on_when_filler_before_a_plex_item_ends() {
+        assert!(!channel_moved_on(false, None, Some(1_000), true, 0, 999));
+        assert!(channel_moved_on(false, None, Some(1_000), false, 0, 1_000));
+        assert!(!channel_moved_on(false, None, None, true, i64::MAX, i64::MAX));
+    }
+}
+

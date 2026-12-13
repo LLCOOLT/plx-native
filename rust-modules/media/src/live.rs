@@ -1,9 +1,11 @@
 //! **Live TV playback**: what a channel's stream IS, and which channel the player is on.
 //!
-//! A Tunarr channel is one continuous MPEG-TS stream (`/stream/channels/{uuid}.ts`) with no
-//! Plex decision behind it, so nobody has told the app its codecs or frame rate. The Starfish Load
-//! payload must declare both before the first byte is fed (`player/CLAUDE.md`: a 24p H.264 stream
-//! declared at 60 presents at 13 fps), so a tune first PROBES the stream: [`probe`] reads its first
+//! Tunarr's stream for a channel is one continuous MPEG-TS stream (`/stream/channels/{uuid}.ts`)
+//! with no Plex decision behind it, so nobody has told the app its codecs or frame rate. (A
+//! programme Tunarr names a Plex item for plays from Plex instead, unprobed:
+//! [`LiveSession::direct`].) The Starfish Load payload must declare both before the first byte is
+//! fed (`player/CLAUDE.md`: a 24p H.264 stream declared at 60 presents at 13 fps), so a tune that
+//! plays the stream first PROBES it: [`probe`] reads its first
 //! seconds, [`analyse`] finds the PAT and PMT (the codecs) and measures the video PES timestamps
 //! (the frame rate). The probe's connection is closed before playback opens its own; Tunarr keeps
 //! the channel's transcode alive for several seconds after the last viewer leaves
@@ -30,10 +32,14 @@ pub struct LiveSession {
     /// The tune failed (the probe could not reach the stream, or found nothing playable in it):
     /// the banner says so and OK retries.
     pub failed: bool,
-    /// On a virtual channel (`plx_data::vchannel`): the wall-clock instant the programme playing
-    /// began on the channel's timeline — position 0 of the item — so how far the viewer has
-    /// fallen behind live (a pause) is [`LiveSession::behind_ms`]. `None` on a Tunarr channel.
+    /// While a library item plays (a virtual channel's programme, or a Tunarr channel's played
+    /// [`LiveSession::direct`]ly): the wall-clock instant at which the item's position 0 lies on
+    /// the channel's timeline, so how far the viewer has fallen behind live (a pause) is
+    /// [`LiveSession::behind_ms`]. `None` while Tunarr's stream plays.
     pub airing_start_ms: Option<i64>,
+    /// A Tunarr channel whose programme plays from its Plex server directly
+    /// (`plx_data::livetv::native`) rather than as Tunarr's transcoded stream.
+    pub direct: bool,
 }
 
 /// How far behind live a virtual channel must be before OK jumps back rather than only raising
@@ -43,7 +49,7 @@ pub const JUMP_TO_LIVE_MS: i64 = 10_000;
 impl LiveSession {
     /// A channel about to be tuned.
     pub fn tuning(lineup: Arc<Lineup>, index: usize, previous: Option<usize>) -> Self {
-        Self { lineup, index, previous, facts: None, failed: false, airing_start_ms: None }
+        Self { lineup, index, previous, facts: None, failed: false, airing_start_ms: None, direct: false }
     }
 }
 
@@ -58,13 +64,20 @@ impl LiveSession {
         self.channel().is_some_and(|c| plx_data::livetv::virtual_playlist(&c.url).is_some())
     }
 
-    /// Has a virtual channel fallen far enough behind live (a pause) that OK jumps back?
+    /// Does the channel play a LIBRARY ITEM the app resolves itself — a virtual channel's programme,
+    /// or a Tunarr channel's played directly — rather than Tunarr's real-time stream? Such a
+    /// playback pauses, has Plex tracks to choose, and its item ending is the channel moving on.
+    pub fn plays_item(&self) -> bool {
+        self.direct || self.is_virtual()
+    }
+
+    /// Has a channel playing an item fallen far enough behind live (a pause) that OK jumps back?
     pub fn is_behind(&self, now_ms: i64, playpos_ns: i64) -> bool {
         self.behind_ms(now_ms, playpos_ns) >= JUMP_TO_LIVE_MS
     }
 
-    /// How far behind live a virtual channel is at `now_ms` with the item at `playpos_ns`: 0 when
-    /// on time (or ahead, or not a virtual channel).
+    /// How far behind live a channel playing an item is at `now_ms` with the item at `playpos_ns`:
+    /// 0 when on time (or ahead, or while Tunarr's stream plays).
     pub fn behind_ms(&self, now_ms: i64, playpos_ns: i64) -> i64 {
         match self.airing_start_ms {
             Some(start) => ((now_ms - start) - playpos_ns / 1_000_000).max(0),
@@ -491,6 +504,18 @@ mod tests {
         assert!(s.is_behind(1_000_000 + 660_000, 600_000 * 1_000_000));
         let tunarr = session("http://192.0.2.20:8000/stream/1", None);
         assert!(!tunarr.is_virtual() && tunarr.behind_ms(i64::MAX / 2, 0) == 0, "a Tunarr stream is always live");
+    }
+
+    /// A Tunarr channel whose programme plays from Plex directly is an item like a virtual
+    /// channel's: it pauses and falls behind, while the same channel on Tunarr's stream does not.
+    #[test]
+    fn a_tunarr_channel_played_directly_plays_an_item() {
+        let stream = session("http://192.0.2.20:8000/stream/channels/a.ts", None);
+        assert!(!stream.plays_item());
+        let direct = LiveSession { direct: true, ..session("http://192.0.2.20:8000/stream/channels/a.ts", Some(1_000_000)) };
+        assert!(direct.plays_item() && !direct.is_virtual());
+        assert_eq!(direct.behind_ms(1_000_000 + 660_000, 600_000 * 1_000_000), 60_000);
+        assert!(session("plxvc:42", None).plays_item());
     }
 
     use super::*;

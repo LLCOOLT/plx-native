@@ -1,7 +1,8 @@
 //! **Live TV** — the channels and guide of a Tunarr server, consumed exactly the way Plex and
 //! Jellyfin consume one: Tunarr presents itself as an HDHomeRun tuner (`discover.json`,
 //! `lineup.json`, one continuous MPEG-TS stream per channel) and publishes an XMLTV guide; Plex
-//! Media Server is not in the path for those channels. The profile's virtual channels
+//! Media Server is not in the path for those channels' streams — though when Tunarr names the Plex
+//! item a channel airs ([`native`]), the tune plays that item from Plex directly instead. The profile's virtual channels
 //! (`crate::vchannel` — library items the app airs itself, kept as Plex playlists) are merged into
 //! the same lineup ([`virtual_channel`]). The design record is `docs/live-tv-plan.md`.
 //!
@@ -13,6 +14,8 @@
 //! * [`source`] — the blocking reads and the LAN search, run by the store's workers.
 //! * [`plexmatch`] — whether an airing is in the viewer's Plex library, so the guide can offer it
 //!   from the start.
+//! * [`native`] — what a Tunarr channel airs now, resolved to the Plex item behind it so a tune can
+//!   direct play the original file instead of Tunarr's transcode.
 //!
 //! [`LiveTvState`] is the store's logical state; `stores::livetv` puts the command vocabulary and
 //! the machine in front of it, like every other store. The configured server's address is an
@@ -21,6 +24,7 @@
 
 pub mod guide;
 pub mod hdhr;
+pub mod native;
 pub mod plexmatch;
 pub mod on_now;
 pub mod suggested;

@@ -171,9 +171,10 @@ pub struct Engine {
     pub placed_src: (c_int, c_int),
     pub eos_pushed: bool, // Kodi VIDEO_DRAIN: pushEOS() sent once at true EOF
     pub rebase_pending: bool, // g_rebase_pending
-    /// This engine plays a Live TV STREAM (a Tunarr channel, `route::live_stream`): one that
-    /// arrives at the speed it plays, so the cushion it starts with is the cushion it keeps
-    /// ([`prime_depth`]). A virtual channel's programme is a library file and is not one.
+    /// This engine plays a Live TV STREAM (Tunarr's transcoded stream, `route::live_stream`): one
+    /// that arrives at the speed it plays, so the cushion it starts with is the cushion it keeps
+    /// ([`prime_depth`]). A library file a channel plays (a virtual channel's programme, or a
+    /// Tunarr channel's played directly) is not one.
     pub live: bool,
     // In-place seek only: keyframes this far AHEAD of the seek target are stale frames the demuxer
     // produced from its pre-flush read position before the reopen+av_seek won the race (playback
